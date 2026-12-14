@@ -1,0 +1,32 @@
+name: Sync AdvancedSlimePaper
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/sync-asp.yml
+      - scripts/sync_asp.py
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-asp
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'AsteriMC/AdvancedSlimePaper' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Fast-forward mirrors and propose merges
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/sync_asp.py

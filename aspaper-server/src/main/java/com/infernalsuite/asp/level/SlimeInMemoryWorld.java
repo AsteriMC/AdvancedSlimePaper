@@ -81,6 +81,49 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
 
     }
 
+
+    /**
+     * Re-seed only an evacuated, transient level. Never mutate the backing map while
+     * Moonrise can still access a holder (including proto chunks and pending IO).
+     * The caller supplies a fresh unpublished clone, not a previous live snapshot.
+     * Returns the number of remaining holders, or zero after a successful reset.
+     */
+    public int restoreTransientChunks(SlimeWorld template) {
+        if (!org.bukkit.Bukkit.isPrimaryThread() || !this.readOnly || !template.isReadOnly()
+                || template instanceof SlimeWorldInstance || !getName().equals(template.getName())
+                || !instance.players().isEmpty() || !instance.getWorld().getForceLoadedChunks().isEmpty()
+                || org.bukkit.Bukkit.getWorld(getName()) != instance.getWorld()) {
+            throw new IllegalStateException("Unsafe transient level reset");
+        }
+        int holders = instance.moonrise$getChunkTaskScheduler().chunkHolderManager.size();
+        if (holders != 0) {
+            // ChunkMap.tick skips both unloads and autosave on noSave levels.
+            // Run one normal Moonrise batch, then allow callbacks to finish before rechecking.
+            if (this.discardingTransientChunks) throw new IllegalStateException("Recursive transient drain");
+            this.discardingTransientChunks = true;
+            try {
+                instance.moonrise$getChunkTaskScheduler().chunkHolderManager.processUnloads();
+            } finally {
+                this.discardingTransientChunks = false;
+            }
+            return holders;
+        }
+        if (!instance.getWorld().getEntities().isEmpty()
+                || instance.getBlockTicks().count() != 0 || instance.getFluidTicks().count() != 0) {
+            throw new IllegalStateException("Entities or ticks survived chunk drain");
+        }
+        Long2ObjectMap<SlimeChunk> replacement = new Long2ObjectOpenHashMap<>();
+        for (SlimeChunk chunk : template.getChunkStorage()) {
+            replacement.put(Util.chunkPosition(chunk.getX(), chunk.getZ()), chunk);
+        }
+        this.chunkStorage.clear();
+        this.chunkStorage.putAll(replacement);
+        return 0;
+    }
+
+    // Only set for the synchronous unload batch of an evacuated transient level.
+    private boolean discardingTransientChunks;
+
     @Override
     public String getName() {
         return this.instance.getMinecraftWorld().serverLevelData.getLevelName();
@@ -137,7 +180,8 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
         final int x = providedChunk.locX;
         final int z = providedChunk.locZ;
 
-        if (FastChunkPruner.canBePruned(this, providedChunk, slices)) {
+        // Never encode a discarded course into the next lease. Normal unloads still save.
+        if (this.discardingTransientChunks || FastChunkPruner.canBePruned(this, providedChunk, slices)) {
             this.chunkStorage.remove(Util.chunkPosition(x, z));
             return;
         }

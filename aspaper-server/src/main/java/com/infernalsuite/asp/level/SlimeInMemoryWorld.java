@@ -9,7 +9,6 @@ import com.infernalsuite.asp.api.exceptions.WorldAlreadyExistsException;
 import com.infernalsuite.asp.api.loaders.SlimeLoader;
 import com.infernalsuite.asp.api.world.properties.SlimeProperties;
 import com.infernalsuite.asp.level.chunk.*;
-import com.infernalsuite.asp.pdc.AdventurePersistentDataContainer;
 import com.infernalsuite.asp.serialization.slime.SlimeSerializer;
 import com.infernalsuite.asp.skeleton.SkeletonCloning;
 import com.infernalsuite.asp.skeleton.SkeletonSlimeWorld;
@@ -32,6 +31,7 @@ import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
@@ -57,11 +57,13 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
     private final SlimeLevelInstance instance;
 
     private final ConcurrentMap<String, BinaryTag> extra;
-    private final AdventurePersistentDataContainer extraPDC;
     private final SlimePropertyMap propertyMap;
     private final SlimeLoader loader;
 
-    private final Long2ObjectMap<SlimeChunk> chunkStorage = new Long2ObjectOpenHashMap<>();
+    // Read from chunk load tasks, the main thread and save/unload paths; keep it synchronized
+    // so concurrent access cannot transiently return null for a chunk that is present.
+    private final Long2ObjectMap<SlimeChunk> chunkStorage =
+        it.unimi.dsi.fastutil.longs.Long2ObjectMaps.synchronize(new Long2ObjectOpenHashMap<>());
     private boolean readOnly;
 
     public SlimeInMemoryWorld(SlimeBootstrap bootstrap, SlimeLevelInstance instance) {
@@ -77,7 +79,6 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
             this.chunkStorage.put(pos, initial);
         }
 
-        this.extraPDC = new AdventurePersistentDataContainer(this.extra);
     }
 
     @Override
@@ -102,8 +103,18 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
             LevelChunkTicks<Block> blockLevelChunkTicks = new LevelChunkTicks<>();
             LevelChunkTicks<Fluid> fluidLevelChunkTicks = new LevelChunkTicks<>();
 
+            // Empty chunks must also have a valid section array. Passing null makes
+            // LevelChunk contain null sections, which breaks Paper's chunk packet /
+            // heightmap / ChunkHolder paths.
+            LevelChunkSection[] emptySections = new LevelChunkSection[this.instance.getSectionsCount()];
+            for (int sectionId = 0; sectionId < emptySections.length; sectionId++) {
+                emptySections[sectionId] = new LevelChunkSection(
+                    this.instance.palettedContainerFactory().createForBlockStates(this.instance, pos, this.instance.getSectionYFromSectionIndex(sectionId)),
+                    this.instance.palettedContainerFactory().createForBiomes()
+                );
+            }
             levelChunk = new SlimeChunkLevel(this.instance, null, pos, UpgradeData.EMPTY, blockLevelChunkTicks, fluidLevelChunkTicks,
-                    0L, null, null, null);
+                    0L, emptySections, null, null);
 
             //Make SlimeProperties.DEFAULT_BIOME work
             RandomState randomState = instance.getChunkSource().randomState();
@@ -306,7 +317,9 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
 
     @Override
     public @NotNull PersistentDataContainer getPersistentDataContainer() {
-        return this.extraPDC;
+        // The Bukkit world PDC is the authoritative container; it is the one
+        // serialized into the "BukkitValues" extra tag on save.
+        return this.instance.persistentDataContainer;
     }
 
     public void promoteInChunkStorage(SlimeChunkLevel chunk) {

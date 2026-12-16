@@ -55,7 +55,9 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
     private final SlimePropertyMap propertyMap;
     private final SlimeLoader loader;
 
-    private final Long2ObjectMap<SlimeChunk> chunkStorage = new Long2ObjectOpenHashMap<>();
+    // Moonrise reads POI data on I/O workers while the server thread promotes chunks.
+    private final Long2ObjectMap<SlimeChunk> chunkStorage =
+            it.unimi.dsi.fastutil.longs.Long2ObjectMaps.synchronize(new Long2ObjectOpenHashMap<>());
     private boolean readOnly;
 
     public SlimeInMemoryWorld(SlimeBootstrap bootstrap, SlimeLevelInstance instance) {
@@ -109,8 +111,10 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
         for (SlimeChunk chunk : template.getChunkStorage()) {
             replacement.put(Util.chunkPosition(chunk.getX(), chunk.getZ()), chunk);
         }
-        this.chunkStorage.clear();
-        this.chunkStorage.putAll(replacement);
+        synchronized (this.chunkStorage) {
+            this.chunkStorage.clear();
+            this.chunkStorage.putAll(replacement);
+        }
         return 0;
     }
 
@@ -210,7 +214,16 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
 
     @Override
     public Collection<SlimeChunk> getChunkStorage() {
-        return this.chunkStorage.values();
+        synchronized (this.chunkStorage) {
+            return new java.util.ArrayList<>(this.chunkStorage.values());
+        }
+    }
+
+    private Long2ObjectMap<SlimeChunk> chunkSnapshot() {
+        // Keep conversion, pruning and other world callbacks outside the map lock.
+        synchronized (this.chunkStorage) {
+            return new Long2ObjectOpenHashMap<>(this.chunkStorage);
+        }
     }
 
     @Override
@@ -223,7 +236,7 @@ public class SlimeInMemoryWorld implements SlimeWorld, SlimeWorldInstance {
         SlimeWorld world = SkeletonCloning.weakCopy(this);
 
         Long2ObjectMap<SlimeChunk> cloned = new Long2ObjectOpenHashMap<>();
-        for (Long2ObjectMap.Entry<SlimeChunk> entry : this.chunkStorage.long2ObjectEntrySet()) {
+        for (Long2ObjectMap.Entry<SlimeChunk> entry : chunkSnapshot().long2ObjectEntrySet()) {
             SlimeChunk clonedChunk = entry.getValue();
             // NMS "live" chunks need to be converted
             {

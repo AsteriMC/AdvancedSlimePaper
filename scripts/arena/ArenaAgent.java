@@ -8,13 +8,18 @@ public final class ArenaAgent implements ClassFileTransformer {
     private static final String CHUNK = INDEX + "$TrackedChunk";
     // If the outer class was unsupported or the nested class loaded first, retain both writes.
     private volatile ClassLoader readerLoader;
+    private final boolean storageOnly;
+    private ArenaAgent(boolean storageOnly) { this.storageOnly = storageOnly; }
     public static void premain(String args, Instrumentation instrumentation) {
-        instrumentation.addTransformer(new ArenaAgent());
+        instrumentation.addTransformer(new ArenaAgent("storage".equals(args)));
     }
     @Override public byte[] transform(ClassLoader loader, String name, Class<?> type,
                                      ProtectionDomain domain, byte[] bytes) {
+        if (storageOnly && !"com/infernalsuite/asp/level/SlimeInMemoryWorld".equals(name)) return null;
         if (!"ca/spottedleaf/moonrise/common/list/ReferenceList".equals(name)
             && !INDEX.equals(name) && !CHUNK.equals(name)
+            && !"net/minecraft/world/level/chunk/LevelChunk".equals(name)
+            && !"com/infernalsuite/asp/level/chunk/SlimeChunkConverter".equals(name)
             && !"com/infernalsuite/asp/level/SlimeInMemoryWorld".equals(name)
             && !"io/papermc/paper/antixray/ChunkPacketBlockControllerAntiXray".equals(name)) return null;
         if (CHUNK.equals(name) && (loader == null || readerLoader != loader)) return null;

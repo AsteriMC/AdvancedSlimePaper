@@ -71,7 +71,7 @@ public class ArenaPatch {
     static final String SKY = "6e3bbeac8dacff12e4f8017146db2b587b2984bf1c81205b0d460947673c287c";
 
     // SkyBattle has its own synchronized storage and custom empty section factory.
-    // Its unload method matches the pinned upstream version. Keep every other method.
+    // Preserve its factory and serialization logic while snapshotting before iteration.
     static byte[] skyLevel(byte[] original, byte[] donor) {
         var cf = ClassFile.of();
         var source = cf.parse(donor);
@@ -81,15 +81,32 @@ public class ArenaPatch {
             .filter(m -> m.methodName().equalsString("restoreTransientChunks")).findFirst().orElseThrow();
         var unload = source.methods().stream()
             .filter(m -> m.methodName().equalsString("unload")).findFirst().orElseThrow();
-        int[] replaced = {0};
+        var storage = source.methods().stream()
+            .filter(m -> m.methodName().equalsString("getChunkStorage")).findFirst().orElseThrow();
+        var snapshot = source.methods().stream()
+            .filter(m -> m.methodName().equalsString("chunkSnapshot")).findFirst().orElseThrow();
+        int[] replaced = {0,0,0};
         var data = cf.transformClass(cf.parse(original), (out, element) -> {
             if (element instanceof MethodModel m && m.methodName().equalsString("unload")
                     && m.methodTypeSymbol().equals(unload.methodTypeSymbol())) {
                 out.with(flag).with(reset).with(unload);
                 replaced[0]++;
+            } else if (element instanceof MethodModel m && m.methodName().equalsString("getChunkStorage")
+                    && m.methodTypeSymbol().equals(storage.methodTypeSymbol())) {
+                out.with(storage).with(snapshot);
+                replaced[1]++;
+            } else if (element instanceof MethodModel m && m.methodName().equalsString("getSerializableCopy")) {
+                out.transformMethod(m, MethodTransform.transformingCode((b,e) -> {
+                    if (e instanceof FieldInstruction field && field.opcode() == Opcode.GETFIELD
+                            && field.owner().asInternalName().equals(LEVEL)
+                            && field.name().equalsString("chunkStorage")) {
+                        b.invokevirtual(ClassDesc.ofInternalName(LEVEL), "chunkSnapshot", snapshot.methodTypeSymbol());
+                        replaced[2]++;
+                    } else b.with(e);
+                }));
             } else out.with(element);
         });
-        if (replaced[0] != 1) throw new IllegalStateException("Unexpected ASP unload descriptor");
+        if (!Arrays.equals(replaced, new int[]{1,1,1})) throw new IllegalStateException("Unexpected ASP storage layout");
         return data;
     }
 
@@ -198,13 +215,100 @@ public class ArenaPatch {
         return result;
     }
 
+    static final String CONVERTER = "com/infernalsuite/asp/level/chunk/SlimeChunkConverter";
+
+    // Both pinned methods have the same first two tag conversions. SB has a different tail.
+    static byte[] palettes(byte[] original, byte[] helper) {
+        var cf = ClassFile.of();
+        var source = cf.parse(helper);
+        var decode = source.methods().stream().filter(m -> m.methodName().equalsString("decodePalette")).findFirst().orElseThrow();
+        int[] count = {0};
+        var preset = source.methods().stream().filter(m -> m.methodName().equalsString("presetCodec")).findFirst().orElseThrow();
+        int[] codecs = {0};
+        boolean[] pending = {false};
+        var edit = ClassTransform.transformingMethods(m -> m.methodName().equalsString("deserializeSlimeChunk"),
+            MethodTransform.transformingCode((b, e) -> {
+                if (e instanceof InvokeInstruction call && count[0] < 2) {
+                    if (call.name().equalsString("codecRW")
+                            && call.owner().asInternalName().equals("net/minecraft/world/level/chunk/PalettedContainer")
+                            && call.typeSymbol().equals(preset.methodTypeSymbol())) {
+                        codecs[0]++;
+                        b.invokestatic(ClassDesc.ofInternalName(CONVERTER), "presetCodec", preset.methodTypeSymbol());
+                        return;
+                    }
+                    if (pending[0]) {
+                        if (!call.name().equalsString("parse")) throw new IllegalStateException("Unexpected palette codec");
+                        b.aload(0);
+                        if (count[0]++ == 0) b.aload(16);
+                        else b.getstatic(CD_Boolean, "TRUE", CD_Boolean);
+                        b.iload(11); // sectionId in both SHA-pinned server builds
+                        b.invokestatic(ClassDesc.ofInternalName(CONVERTER), "decodePalette", decode.methodTypeSymbol());
+                        pending[0] = false;
+                        return;
+                    }
+                    if (call.name().equalsString("convertTag")) {
+                        pending[0] = true;
+                        return;
+                    }
+                }
+                b.with(e);
+            }));
+        var result = cf.transformClass(cf.parse(original), edit.andThen(ClassTransform.endHandler(out -> {
+            source.fields().forEach(out::with);
+            for (var name : java.util.List.of("preparePaletteKeys", "indexPalette", "prepareBlockPalette")) {
+                out.with(source.methods().stream().filter(m -> m.methodName().equalsString(name)).findFirst().orElseThrow());
+            }
+            out.with(preset);
+            out.with(decode);
+        })));
+        if (count[0] != 2 || codecs[0] != 1) throw new IllegalStateException("Missing palette calls");
+        return result;
+    }
+
+    static final String LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
+
+    // Level constructs its factory from the same registry it stores. Keep the
+    // original server factory path for levels with a different registry.
+    static byte[] chunkFactory(byte[] original) {
+        var cf = ClassFile.of();
+        var level = ClassDesc.of("net.minecraft.world.level.Level");
+        var registry = ClassDesc.of("net.minecraft.core.RegistryAccess");
+        var factory = ClassDesc.of("net.minecraft.world.level.chunk.PalettedContainerFactory");
+        int[] sites = {0};
+        var result = cf.transformClass(cf.parse(original), ClassTransform.transformingMethods(
+            m -> m.methodName().equalsString("<init>") && m.methodTypeSymbol().parameterCount() > 0
+                && m.methodTypeSymbol().parameterType(0).equals(level),
+            MethodTransform.transformingCode((b,e) -> {
+                if (e instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKESTATIC
+                        && call.owner().asSymbol().equals(factory) && call.name().equalsString("create")
+                        && call.typeSymbol().equals(MethodTypeDesc.of(factory, registry))) {
+                    var fallback = b.newLabel();
+                    var done = b.newLabel();
+                    b.dup().aload(1).invokevirtual(level, "registryAccess", MethodTypeDesc.of(registry))
+                        .if_acmpne(fallback).pop().aload(1)
+                        .invokevirtual(level, "palettedContainerFactory", MethodTypeDesc.of(factory))
+                        .goto_(done).labelBinding(fallback).with(e).labelBinding(done);
+                    sites[0]++;
+                } else b.with(e);
+            })));
+        if (sites[0] != 1) throw new IllegalStateException("Unexpected LevelChunk factory sites");
+        return result;
+    }
+
     public static void main(String[] args) throws Exception {
         try(var jar = new ZipFile(args[0])) {
             Path output=Path.of(args[1]);
-            for (String name:List.of(LEVEL,XRAY,LIST,NEAR,TRACKED)) {
+            for (String name:List.of(LEVEL,XRAY,LIST,NEAR,TRACKED,CONVERTER,LEVEL_CHUNK)) {
                 byte[] original=jar.getInputStream(jar.getEntry(name+".class")).readAllBytes();
                 String hash=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(original));
-                if (name.equals(TRACKED)) {
+                if (name.equals(LEVEL_CHUNK)) {
+                    if (!hash.equals("3bbc8b1f0a50118362ab7ef0b5b231b05ae37fc7756fc3bc8531811de297709e"))
+                        throw new IllegalArgumentException(name);
+                } else if (name.equals(CONVERTER)) {
+                    if (!Set.of("8e292122788060219f007f23498eea68b519296771780cb799e45d811478e696",
+                            "6ddb625aa2945652cbac18ee199013efbfd0cff8c4a9d15b470091712dcf1bc8").contains(hash))
+                        throw new IllegalArgumentException(name);
+                } else if (name.equals(TRACKED)) {
                     if (!hash.equals("ad29d732818c8496b3fa9ff29621b86a5bd7b213d1fc2fb3deba9ec26ca7a39c"))
                         throw new IllegalArgumentException(name);
                 } else if (name.equals(NEAR)) {
@@ -215,7 +319,16 @@ public class ArenaPatch {
                         throw new IllegalArgumentException(name);
                 } else if(!(name.equals(LEVEL) && SKY.equals(hash)) && !hash.equals(name.equals(LEVEL)?"fd811100d01b80038a28dbc0e8f8f320c9f4e70d5cd5f87e245b63856fa9209c":"7230d17e99816c51a0a0b702b381a22785f2ea4beb006ed5373cf89f65a8eb34"))
                     throw new IllegalArgumentException(name);
-                byte[] data=name.equals(TRACKED)?tracked(original):name.equals(NEAR)?nearby(original):name.equals(LIST)?playerLists(original,Files.readAllBytes(output.resolve(name+".class"))):name.equals(LEVEL)?Files.readAllBytes(output.resolve(name+".class")):optimize(original);
+                byte[] data = switch (name) {
+                    case LEVEL_CHUNK -> chunkFactory(original);
+                    case CONVERTER -> palettes(original, Files.readAllBytes(output.resolve(name+".class")));
+                    case TRACKED -> tracked(original);
+                    case NEAR -> nearby(original);
+                    case LIST -> playerLists(original, Files.readAllBytes(output.resolve(name+".class")));
+                    case LEVEL -> Files.readAllBytes(output.resolve(name+".class"));
+                    case XRAY -> optimize(original);
+                    default -> throw new IllegalArgumentException(name);
+                };
                 if (SKY.equals(hash)) data = skyLevel(original, data);
                 var errors=ClassFile.of().verify(data);
                 if(!errors.isEmpty()) throw new IllegalStateException(errors.toString());

@@ -52,12 +52,12 @@ text=converter.read_text('utf8')
 helper=out/'SlimeChunkConverter.java'
 helper.write_text(text[:text.index('    private static final Codec')] +
                   text[text.index('    // Each world'):text.index('    public static SlimeChunkLevel deserializeSlimeChunk')] + '}','utf8')
-subprocess.run([java/'javac','@'+str(classpath),'-proc:none','-d',out,src,here/'ArenaAgent.java',here/'ReferenceList.java'],check=True)
+subprocess.run([java/'javac','@'+str(classpath),'-proc:none','-d',out,src,here/'ArenaAgent.java',here/'ReferenceList.java',here/'SimpleBitStorage.java'],check=True)
 subprocess.run([java/'javac','@'+str(classpath),'-proc:none','-d',out,helper],check=True)
 subprocess.run([java/'java','@'+str(classpath),here/'ArenaPatch.java',server,out],check=True)
 with zipfile.ZipFile(out/'arena.jar','w') as jar:
     jar.writestr('META-INF/MANIFEST.MF','Manifest-Version: 1.0\r\nPremain-Class: ArenaAgent\r\n\r\n')
     jar.write(out/'ArenaAgent.class','ArenaAgent.class')
     bins=list(out.glob('*.bin'))
-    assert len(bins)==7
+    assert len(bins)==8
     for p in bins: jar.write(p,p.name)

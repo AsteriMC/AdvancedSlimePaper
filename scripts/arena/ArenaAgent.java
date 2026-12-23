@@ -17,6 +17,7 @@ public final class ArenaAgent implements ClassFileTransformer {
                                      ProtectionDomain domain, byte[] bytes) {
         if (storageOnly && !"com/infernalsuite/asp/level/SlimeInMemoryWorld".equals(name)) return null;
         if (!"ca/spottedleaf/moonrise/common/list/ReferenceList".equals(name)
+            && !"net/minecraft/util/SimpleBitStorage".equals(name)
             && !INDEX.equals(name) && !CHUNK.equals(name)
             && !"net/minecraft/world/level/chunk/LevelChunk".equals(name)
             && !"com/infernalsuite/asp/level/chunk/SlimeChunkConverter".equals(name)

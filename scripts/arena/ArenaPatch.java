@@ -295,13 +295,47 @@ public class ArenaPatch {
         return result;
     }
 
+    private static final String STORAGE = "net/minecraft/util/SimpleBitStorage";
+
+    static byte[] countSections(byte[] original, byte[] donor) {
+        var cf = ClassFile.of();
+        var owner = ClassDesc.ofInternalName(STORAGE);
+        var method = cf.parse(donor).methods().stream()
+            .filter(m -> m.methodName().equalsString("asteri$countSection")).findFirst().orElseThrow();
+        int[] matches = {0};
+        var result = cf.transformClass(cf.parse(original), (out, e) -> {
+            if (e instanceof MethodModel m && m.methodName().equalsString("moonrise$countEntries")) {
+                matches[0]++;
+                out.with(method);
+                out.transformMethod(m, MethodTransform.transformingCode(new CodeTransform() {
+                    @Override public void atStart(CodeBuilder b) {
+                        var fallback = b.newLabel();
+                        var longs = CD_long.arrayType();
+                        b.aload(0).getfield(owner, "bits", CD_int).loadConstant(4).if_icmpne(fallback)
+                            .aload(0).getfield(owner, "size", CD_int).loadConstant(4096).if_icmpne(fallback)
+                            .aload(0).getfield(owner, "data", longs).arraylength().loadConstant(256).if_icmpne(fallback)
+                            .aload(0).getfield(owner, "data", longs)
+                            .invokestatic(owner, "asteri$countSection", method.methodTypeSymbol()).areturn()
+                            .labelBinding(fallback);
+                    }
+                    @Override public void accept(CodeBuilder b, CodeElement element) { b.with(element); }
+                }));
+            } else out.with(e);
+        });
+        if (matches[0] != 1) throw new IllegalStateException("Unexpected counting method");
+        return result;
+    }
+
     public static void main(String[] args) throws Exception {
         try(var jar = new ZipFile(args[0])) {
             Path output=Path.of(args[1]);
-            for (String name:List.of(LEVEL,XRAY,LIST,NEAR,TRACKED,CONVERTER,LEVEL_CHUNK)) {
+            for (String name:List.of(LEVEL,XRAY,LIST,NEAR,TRACKED,CONVERTER,LEVEL_CHUNK,STORAGE)) {
                 byte[] original=jar.getInputStream(jar.getEntry(name+".class")).readAllBytes();
                 String hash=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(original));
-                if (name.equals(LEVEL_CHUNK)) {
+                if (name.equals(STORAGE)) {
+                    if (!hash.equals("58e76604d9ac1dca069f21f6604ff04cf25830caaea78f1a91bbb2c3cceb7f5a"))
+                        throw new IllegalArgumentException(name);
+                } else if (name.equals(LEVEL_CHUNK)) {
                     if (!hash.equals("3bbc8b1f0a50118362ab7ef0b5b231b05ae37fc7756fc3bc8531811de297709e"))
                         throw new IllegalArgumentException(name);
                 } else if (name.equals(CONVERTER)) {
@@ -321,6 +355,7 @@ public class ArenaPatch {
                     throw new IllegalArgumentException(name);
                 byte[] data = switch (name) {
                     case LEVEL_CHUNK -> chunkFactory(original);
+                    case STORAGE -> countSections(original, Files.readAllBytes(output.resolve(name+".class")));
                     case CONVERTER -> palettes(original, Files.readAllBytes(output.resolve(name+".class")));
                     case TRACKED -> tracked(original);
                     case NEAR -> nearby(original);
